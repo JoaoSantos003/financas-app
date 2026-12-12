@@ -1993,6 +1993,72 @@ const notaAtivo = a => {
 };
 const permiteFracao = a => a.fracao != null ? !!a.fracao : !!classe(a.classe)?.fracao;
 /** Posições a partir das transações (preço médio em R$ com custo médio móvel, como a planilha). */
+/* ---------- renda fixa corrigida pela taxa contratada ---------- */
+const RF_INDEX = {ipca: 'IPCA +', pre: 'Prefixado', cdi: '% do CDI'};
+const temValorManual = a => a.valorManual != null && a.valorManual !== '';
+const rfAuto = a => temValorManual(a) && !!RF_INDEX[a.rfIndex] && Number(a.rfTaxa) > 0 && !!a.valorData;
+const rfDescr = a => a.rfIndex === 'cdi' ? `${Number(a.rfTaxa).toLocaleString('pt-BR')}% do CDI` : a.rfIndex === 'pre' ? `pré ${Number(a.rfTaxa).toLocaleString('pt-BR')}% a.a.` : `IPCA + ${Number(a.rfTaxa).toLocaleString('pt-BR')}%`;
+const _diaMs = 864e5, isoDia = t => new Date(t).toISOString().slice(0, 10);
+/** Fator de correção de d0 (exclusive) até d1 (inclusive). est = usou índice ainda não divulgado (repete o último conhecido). */
+function fatorRF(a, d0, d1){
+  if (!(d1 > d0)) return {f: 1, est: false};
+  const t = (Number(a.rfTaxa) || 0) / 100, idx = INV().indices || {}, ini = Date.parse(d0 + 'T12:00:00'), fim = Date.parse(d1 + 'T12:00:00');
+  let f = 1, est = false;
+  if (a.rfIndex === 'cdi'){
+    const cdi = idx.cdi || {}, dias = Object.keys(cdi).sort(); let ult = null;
+    for (const d of dias) if (d <= d0) ult = cdi[d]; else break;
+    if (ult == null && dias.length) ult = cdi[dias[0]];
+    if (ult == null) return {f: 1, est: true, semIndice: true};
+    const ultConhecido = dias[dias.length - 1];
+    for (let x = ini + _diaMs; x <= fim; x += _diaMs){
+      const d = isoDia(x), w = new Date(x).getUTCDay(); if (w === 0 || w === 6) continue;
+      if (cdi[d] != null) ult = cdi[d];
+      else if (d <= ultConhecido) continue;          // dia útil sem CDI dentro da série = feriado
+      else est = true;                               // ainda não divulgado: repete o último
+      f *= 1 + ult / 100 * t;
+    }
+    return {f, est};
+  }
+  let du = 0; for (let x = ini + _diaMs; x <= fim; x += _diaMs){ const w = new Date(x).getUTCDay(); if (w !== 0 && w !== 6) du++; }
+  f = Math.pow(1 + t, du / 252);
+  if (a.rfIndex === 'ipca'){
+    const ip = idx.ipca || {}, meses = Object.keys(ip).sort(); if (!meses.length) return {f, est: true, semIndice: true};
+    const ultMes = meses[meses.length - 1];
+    for (let x = ini + _diaMs; x <= fim; x += _diaMs){
+      const d = isoDia(x), m = d.slice(0, 7), nDias = new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0)).getUTCDate();
+      let v = ip[m]; if (v == null){ v = ip[ultMes]; est = true; }
+      f *= Math.pow(1 + v / 100, 1 / nDias);
+    }
+  }
+  return {f, est};
+}
+/** Valor estimado do título na data d, a partir do último valor informado (valorManual em valorData). */
+function valorRF(a, d){
+  const base = Number(a.valorManual) || 0;
+  if (!rfAuto(a)) return {v: base, est: false};
+  if (d >= a.valorData){ const r = fatorRF(a, a.valorData, d); return {v: base * r.f, est: r.est, semIndice: r.semIndice}; }
+  const r = fatorRF(a, d, a.valorData); return {v: base / r.f, est: true};
+}
+/** Busca no Banco Central o IPCA mensal (série 433) e o CDI diário (série 12) desde o título mais antigo; grava em INV().indices. */
+async function atualizarIndices({forcar = false} = {}){
+  const I = INV(), hoje = todayISO(), auto = I.ativos.filter(rfAuto);
+  if (!auto.length || (!forcar && I.indices?.data === hoje)) return null;
+  const br = d => d.split('-').reverse().join('/'), out = {ok: [], falha: []};
+  const desde = d => { const ds = auto.filter(a => a.rfIndex === d).map(a => a.valorData).sort()[0]; return ds ? isoDia(Date.parse(ds + 'T12:00:00') - 70 * _diaMs) : null; };
+  const novo = {};
+  for (const [serie, nome, cod] of [['ipca', 'IPCA', 433], ['cdi', 'CDI', 12]]){
+    const d0 = desde(serie); if (!d0) continue;
+    try { const r = await fetch(`https://api.bcb.gov.br/dados/serie/bcdata.sgs.${cod}/dados?formato=json&dataInicial=${br(d0)}&dataFinal=${br(hoje)}`, {cache: 'no-store'});
+      if (!r.ok) throw r.status; const j = await r.json(), m = {};
+      for (const x of j){ const d = x.data.split('/').reverse().join('-'), v = parseFloat(String(x.valor).replace(',', '.')); if (isFinite(v)) m[serie === 'ipca' ? d.slice(0, 7) : d] = v; }
+      if (!Object.keys(m).length) throw 'vazio';
+      novo[serie] = m; const ult = Object.keys(m).sort().pop();
+      out.ok.push({t: nome, v: serie === 'ipca' ? `${m[ult].toLocaleString('pt-BR')}% em ${ult.slice(5, 7)}/${ult.slice(0, 4)}` : `${(m[ult]).toLocaleString('pt-BR', {maximumFractionDigits: 6})}% ao dia`}); }
+    catch (e) { out.falha.push({t: nome, m: e === 'vazio' ? 'resposta vazia' : typeof e === 'number' ? 'erro ' + e : 'sem conexão com o Banco Central'}); }
+  }
+  if (Object.keys(novo).length) Store.updateInv(i => { const x = i.indices ||= {}; for (const k in novo) x[k] = {...(x[k] || {}), ...novo[k]}; if (!out.falha.length) x.data = hoje; });
+  return out;
+}
 let _pos = null, _posV = -1;
 function posicoes(){
   if (_posV === Store.version && _pos) return _pos;
@@ -2009,9 +2075,10 @@ function posicoes(){
   for (const p of Object.values(P)){
     const a = p.a;
     p.preco = Number(a.preco) || 0; p.precoRS = p.preco * fatorMoeda(a);
-    p.valor = a.valorManual != null && a.valorManual !== '' ? Number(a.valorManual) : p.qtd * p.precoRS;
+    if (rfAuto(a)){ const r = valorRF(a, todayISO()); p.valor = r.v; p.rfEst = r.est; p.rfSemIndice = r.semIndice; }
+    else p.valor = a.valorManual != null && a.valorManual !== '' ? Number(a.valorManual) : p.qtd * p.precoRS;
     p.pm = p.qtd > 0 ? p.custo / p.qtd : 0; p.lucro = p.valor - p.custo; p.ret = p.custo > 0 ? p.valor / p.custo - 1 : 0;
-    p.nota = notaAtivo(a); p.atualizado = a.valorManual != null && a.valorManual !== '' ? a.valorData : a.precoData;
+    p.nota = notaAtivo(a); p.atualizado = rfAuto(a) && !p.rfSemIndice ? todayISO() : a.valorManual != null && a.valorManual !== '' ? a.valorData : a.precoData;
   }
   _pos = P; _posV = Store.version; return P;
 }
@@ -2075,18 +2142,45 @@ function sugerirAporte(aporte){
   return {aporte, patr, patrPos: patr + total, total, sobra: aporte - total, itens: itens.sort((a, b) => b.gasto - a.gasto || (a.p.a.ticker).localeCompare(b.p.a.ticker)), porClasse};
 }
 
+/* ---------- dólar: várias fontes, usa a primeira que responder ---------- */
+async function dolarHoje(tok){
+  const tenta = async (url, ler) => { try { const r = await fetch(url, {cache: 'no-store'}); if (!r.ok) return {st: r.status}; const v = parseFloat(ler(await r.json())); return v > 0 ? {v} : {st: 'vazia'}; } catch { return {st: 'rede'}; } };
+  const fontes = [
+    ['https://economia.awesomeapi.com.br/json/last/USD-BRL', j => j?.USDBRL?.bid],
+    ['https://open.er-api.com/v6/latest/USD', j => j?.rates?.BRL],
+    ['https://api.frankfurter.app/latest?from=USD&to=BRL', j => j?.rates?.BRL],
+  ];
+  if (tok) fontes.push([`https://brapi.dev/api/v2/currency?currency=USD-BRL&token=${encodeURIComponent(tok)}`, j => j?.currency?.[0]?.bidPrice]);
+  let ult = {st: 'rede'};
+  for (const [u, f] of fontes){ ult = await tenta(u, f); if (ult.v) return ult; }
+  return ult;
+}
+/** Dólar diário entre duas datas: AwesomeAPI e, se falhar, PTAX do Banco Central. Retorna {AAAA-MM-DD: preço}. */
+async function dolarPeriodo(d0, d1){
+  const ymd = d => d.replaceAll('-', ''), br = d => d.split('-').reverse().join('/'), out = {};
+  try { const n = Math.min(360, Math.ceil(difDias(d0, d1)) + 5);
+    const r = await fetch(`https://economia.awesomeapi.com.br/json/daily/USD-BRL/${n}?start_date=${ymd(d0)}&end_date=${ymd(d1)}`, {cache: 'no-store'});
+    if (r.ok) for (const x of await r.json()){ const d = new Date(Number(x.timestamp) * 1000).toISOString().slice(0, 10); if (parseFloat(x.bid) > 0 && d >= d0 && d <= d1) out[d] = parseFloat(x.bid); } } catch {}
+  if (Object.keys(out).length) return out;
+  try { const r = await fetch(`https://api.bcb.gov.br/dados/serie/bcdata.sgs.1/dados?formato=json&dataInicial=${br(d0)}&dataFinal=${br(d1)}`, {cache: 'no-store'});
+    if (r.ok) for (const x of await r.json()){ const d = x.data.split('/').reverse().join('-'), v = parseFloat(String(x.valor).replace(',', '.')); if (v > 0) out[d] = v; } } catch {}
+  return out;
+}
+
 /* ---------- cotações automáticas ---------- */
+/** Ticker no formato da Alpha Vantage: CSPX.L → CSPX.LON (Londres), SAP.DE → SAP.DEX, SHOP.TO → SHOP.TRT; ações dos EUA ficam como estão. */
+const simboloAV = t => { const [b, suf] = t.toUpperCase().split('.'); const m = {L: 'LON', LON: 'LON', DE: 'DEX', F: 'FRK', TO: 'TRT', V: 'TRV', PA: 'PAR', AS: 'AMS', SW: 'SWX', MI: 'MIL'}; return suf ? b + '.' + (m[suf] || suf) : b; };
 const CRIPTO_IDS = {BTC:'bitcoin', ETH:'ethereum', SOL:'solana', ADA:'cardano', XRP:'ripple', BNB:'binancecoin', DOT:'polkadot', LTC:'litecoin', USDT:'tether'};
 async function atualizarCotacoes(btn, {silencioso = false} = {}){
   const I = INV(), hoje = todayISO(), res = {ok: [], manual: [], falha: []};
+  const pIdx = atualizarIndices({forcar: true}).catch(() => null);
   const tok = LS.get('fin:brapi', '');
   if (!tok && !silencioso) return configurarCotacoes(true);
   const txt0 = btn?.innerHTML; if (btn){ btn.disabled = true; btn.textContent = 'Atualizando…'; }
   const motivo = st => st === 401 || st === 403 ? 'token inválido ou sem permissão' : st === 404 ? 'ticker não encontrado' : st === 429 ? 'limite de consultas do plano atingido' : st === 'rede' ? 'sem conexão com a fonte' : 'erro ' + st;
   const pegar = async (url) => { let r; try { r = await fetch(url, {cache: 'no-store'}); } catch { throw {st: 'rede'}; } if (!r.ok) throw {st: r.status}; return r.json(); };
   const novos = {};
-  try { const j = await pegar('https://economia.awesomeapi.com.br/json/last/USD-BRL'); const v = parseFloat(j?.USDBRL?.bid); if (v > 0){ novos.usd = v; res.ok.push({t: 'Dólar', v: 'R$ ' + v.toLocaleString('pt-BR', {maximumFractionDigits: 4})}); } else res.falha.push({t: 'Dólar', m: 'resposta vazia'}); }
-  catch (e) { res.falha.push({t: 'Dólar', m: motivo(e.st)}); }
+  { const d = await dolarHoje(tok); if (d.v){ novos.usd = d.v; res.ok.push({t: 'Dólar', v: 'R$ ' + d.v.toLocaleString('pt-BR', {maximumFractionDigits: 4})}); } else res.falha.push({t: 'Dólar', m: d.st === 'vazia' ? 'resposta vazia' : motivo(d.st)}); }
   const ativosComPreco = I.ativos.filter(a => (a.valorManual == null || a.valorManual === '') && (posicoes()[a.id]?.qtd > 0 || notaAtivo(a) > 0));
   const cr = ativosComPreco.filter(a => a.classe === 'cripto' && CRIPTO_IDS[a.ticker.toUpperCase()]);
   if (cr.length){
@@ -2094,9 +2188,24 @@ async function atualizarCotacoes(btn, {silencioso = false} = {}){
       for (const a of cr){ const v = j?.[CRIPTO_IDS[a.ticker.toUpperCase()]]?.brl; if (v > 0){ novos[a.id] = v; res.ok.push({t: a.ticker, v: fmt(v)}); } else res.falha.push({t: a.ticker, m: 'sem preço na resposta'}); } }
     catch (e) { cr.forEach(a => res.falha.push({t: a.ticker, m: motivo(e.st)})); }
   }
-  let parar = null;
+  let parar = null, pararAv = null, avUlt = 0; const avKey = LS.get('fin:alphav', '');
   for (const a of ativosComPreco){
     if (a.classe === 'cripto' && CRIPTO_IDS[a.ticker.toUpperCase()]) continue;
+    if (a.mercado === 'US'){
+      if (!avKey){ res.manual.push({t: a.ticker, m: 'bolsa de fora: ative a Alpha Vantage em Configurar cotações'}); continue; }
+      if (pararAv){ res.falha.push({t: a.ticker, m: pararAv}); continue; }
+      try { const url = `https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=${encodeURIComponent(simboloAV(a.ticker))}&apikey=${encodeURIComponent(avKey)}`;
+        const rapido = x => /second|sparingly|burst/i.test(x?.Information || x?.Note || '');   // limite de 1 consulta por segundo
+        if (avUlt) await new Promise(r => setTimeout(r, Math.max(0, 1300 - (Date.now() - avUlt))));
+        let j = await pegar(url); avUlt = Date.now();
+        for (let k = 0; k < 2 && rapido(j); k++){ await new Promise(r => setTimeout(r, 2000)); j = await pegar(url); avUlt = Date.now(); }
+        const v = parseFloat(j?.['Global Quote']?.['05. price']);
+        if (v > 0){ novos[a.id] = v; res.ok.push({t: a.ticker, v: (a.moeda === 'USD' ? 'US$ ' : 'R$ ') + v.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 4})}); }
+        else if (j?.Note || j?.Information){ const info = j.Information || j.Note || ''; pararAv = rapido(j) ? 'Alpha Vantage pediu para esperar; tente de novo em 1 minuto' : /api ?key/i.test(info) && !/rate|limit|per day/i.test(info) ? 'chave da Alpha Vantage inválida' : 'limite diário da Alpha Vantage atingido (25 consultas)'; res.falha.push({t: a.ticker, m: pararAv}); }
+        else res.falha.push({t: a.ticker, m: j?.['Error Message'] ? 'ticker não encontrado (' + simboloAV(a.ticker) + ')' : 'sem preço na resposta'}); }
+      catch (e) { const m = motivo(e.st); res.falha.push({t: a.ticker, m}); if (e.st === 'rede') pararAv = m; }
+      continue;
+    }
     if (a.mercado !== 'B3' || !/^[A-Z]{4}\d{1,2}$/i.test(a.ticker)){ res.manual.push({t: a.ticker, m: a.mercado === 'US' ? 'bolsa de fora (atualize em Editar)' : 'sem fonte automática (atualize em Editar)'}); continue; }
     if (!tok){ res.falha.push({t: a.ticker, m: 'falta o token da brapi.dev'}); continue; }
     if (parar){ res.falha.push({t: a.ticker, m: parar}); continue; }
@@ -2108,7 +2217,8 @@ async function atualizarCotacoes(btn, {silencioso = false} = {}){
     if (novos.usd){ v.usd = round2(novos.usd * 1000) / 1000; v.usdData = hoje; pontoPreco(v, 'USD', hoje, v.usd); }
     for (const a of v.ativos) if (novos[a.id]){ a.preco = novos[a.id]; a.precoData = hoje; pontoPreco(v, a.id, hoje, a.preco); }
   });
-  if (Object.keys(novos).length) fechamentoAutomatico();
+  const ri = await pIdx; if (ri){ res.ok.push(...ri.ok.map(x => ({...x, t: x.t + ' (renda fixa)'}))); res.falha.push(...ri.falha.map(x => ({...x, t: x.t + ' (renda fixa)'}))); }
+  if (Object.keys(novos).length || ri?.ok.length) fechamentoAutomatico();
   LS.set('fin:cotDia', hoje);
   if (btn){ btn.disabled = false; btn.innerHTML = txt0; }
   UI.soft();
@@ -2137,11 +2247,12 @@ function configurarCotacoes(atualizarDepois){
         <li>Cole abaixo e clique em <b>Salvar e atualizar</b>.</li>
       </ol>
       <div class="fld"><label for="ct-tok">Token da brapi.dev</label><input type="password" id="ct-tok" value="${esc(tok)}" placeholder="cole aqui" autocomplete="off"><div class="hint">Fica salvo só neste navegador. Com ele, o app atualiza os preços sozinho uma vez por dia ao abrir Investimentos.</div></div>
-      <div class="small muted">Outras fontes, sem token: dólar (AwesomeAPI) e criptomoedas (CoinGecko). Ativos de bolsas de fora (ex.: CSPX.L) e renda fixa não têm fonte gratuita: atualize em <b>Ativos › Editar</b>.</div>
+      <div class="fld"><label for="ct-av">Chave da Alpha Vantage (bolsas de fora, opcional)</label><input type="password" id="ct-av" value="${esc(LS.get('fin:alphav', ''))}" placeholder="cole aqui" autocomplete="off"><div class="hint">Para ativos como CSPX.L, SMH.L ou ações dos EUA. Gratuita em <a href="https://www.alphavantage.co/support/#api-key" target="_blank" rel="noopener">alphavantage.co</a> (só pede e-mail; até 25 consultas por dia). Também fica salva só neste navegador.</div></div>
+      <div class="small muted">Outras fontes, sem token: dólar (AwesomeAPI, com fontes reservas e PTAX do Banco Central) e criptomoedas (CoinGecko). Renda fixa não tem fonte gratuita: atualize em <b>Ativos › Editar</b>.</div>
     </div>
     <footer>${tok ? '<button class="btn danger" id="ct-del" style="margin-right:auto">Remover token</button>' : ''}<button class="btn" data-close>Cancelar</button><button class="btn primary" id="ct-ok">Salvar e atualizar</button></footer>`);
   const E = M.el; $('#ct-tok', E).focus();
-  $('#ct-ok', E).onclick = () => { const t = $('#ct-tok', E).value.trim(); LS.set('fin:brapi', t); M.close(); if (t || atualizarDepois) atualizarCotacoes($('#iv-cot')); };
+  $('#ct-ok', E).onclick = () => { const t = $('#ct-tok', E).value.trim(); LS.set('fin:brapi', t); const av = $('#ct-av', E).value.trim(); if (av) LS.set('fin:alphav', av); else LS.del('fin:alphav'); M.close(); if (t || atualizarDepois) atualizarCotacoes($('#iv-cot')); };
   $('#ct-del', E) && ($('#ct-del', E).onclick = () => { LS.del('fin:brapi'); M.close(); toast('Token removido deste navegador.'); UI.soft(); });
 }
 
@@ -2183,6 +2294,7 @@ const qtdFmt = q => (Number(q)||0).toLocaleString('pt-BR', {maximumFractionDigit
 const INV_TABS = [['geral', 'Visão geral'], ['rent', 'Rentabilidade'], ['ativos', 'Ativos'], ['metas', 'Metas'], ['aportar', 'Aportar'], ['transacoes', 'Transações'], ['perguntas', 'Perguntas']];
 function vInvest(v){
   const t = UI.invTab || 'geral';
+  if (!UI._idxAuto && INV().ativos.some(rfAuto) && INV().indices?.data !== todayISO()){ UI._idxAuto = true; setTimeout(() => atualizarIndices().then(r => r?.ok.length && UI.soft()), 500); }
   if (!UI._cotAuto && LS.get('fin:brapi', '') && LS.get('fin:cotDia', '') !== todayISO() && INV().ativos.length){ UI._cotAuto = true; setTimeout(() => atualizarCotacoes(null, {silencioso: true}), 300); }
   v.innerHTML = `<div class="seg" id="inv-tabs" style="margin-bottom:16px">${INV_TABS.map(([id, n]) => `<button data-t="${id}" class="${t === id ? 'on' : ''}">${n}</button>`).join('')}</div><div id="inv-body"></div>`;
   $$('#inv-tabs button', v).forEach(b => b.onclick = () => { UI.invTab = b.dataset.t; LS.set('fin:invTab', UI.invTab); UI.soft(); });
@@ -2222,7 +2334,7 @@ function rentAtivo(a, d0, d1, hoje){
   const fx = d => a.moeda === 'USD' ? (d >= hoje ? {p: Number(INV().usd)} : precoEm('USD', d)) : {p: 1};
   const p0 = q0 ? pr(d0) : {p: 0}, p1 = q1 ? pr(d1) : {p: 0}, c0 = q0 ? fx(d0) : {p: 1}, c1 = q1 ? fx(d1) : {p: 1};
   let v0 = q0 ? (p0 && c0 ? q0 * p0.p * c0.p : null) : 0, v1 = q1 ? (p1 && c1 ? q1 * p1.p * c1.p : null) : 0;
-  if (manual && d1 >= hoje && q1) v1 = Number(a.valorManual);
+  if (manual && d1 >= hoje && q1) v1 = posicoes()[a.id]?.valor ?? Number(a.valorManual);
   const fluxo = trs.reduce((s, t) => s + totalTrans(t), 0), D = Math.max(1, difDias(d0, d1));
   const peso = trs.reduce((s, t) => s + totalTrans(t) * difDias(t.data, d1) / D, 0);
   const ok = v0 != null && v1 != null;
@@ -2251,9 +2363,8 @@ async function buscarDolar(datas){
   const ymd = d => d.replaceAll('-', ''), novos = {};
   for (const d of datas){
     const ini = new Date(Date.parse(d + 'T12:00:00') - 7 * 864e5).toISOString().slice(0, 10);
-    try { const r = await fetch(`https://economia.awesomeapi.com.br/json/daily/USD-BRL/?start_date=${ymd(ini)}&end_date=${ymd(d)}`, {cache: 'no-store'}); if (!r.ok) continue;
-      const arr = (await r.json()).map(x => ({d: new Date(Number(x.timestamp) * 1000).toISOString().slice(0, 10), p: parseFloat(x.bid)})).filter(x => x.p > 0 && x.d <= d).sort((a, b) => a.d.localeCompare(b.d));
-      const ult = arr.pop(); if (ult) novos[ult.d] = ult.p; } catch {}
+    const arr = Object.entries(await dolarPeriodo(ini, d)).sort((a, b) => a[0].localeCompare(b[0]));
+    const ult = arr.pop(); if (ult) novos[ult[0]] = ult[1];
   }
   if (Object.keys(novos).length) Store.updateInv(i => { for (const [d, p] of Object.entries(novos)) pontoPreco(i, 'USD', d, p); });
   return Object.keys(novos).length;
@@ -2268,7 +2379,7 @@ async function buscarHistorico(datas, btn){
   const novos = {}; const falhas = []; let ok = 0;
   const precisaDolar = I.ativos.some(a => a.moeda === 'USD' && I.transacoes.some(t => t.ativo === a.id));
   const dolar = precisaDolar ? await buscarDolar(datas.filter(d => d < hoje)) : 0;
-  if (precisaDolar && !dolar) falhas.push('Dólar: sem resposta da AwesomeAPI para as datas');
+  if (precisaDolar && !dolar) falhas.push('Dólar: nenhuma fonte respondeu para as datas');
   if (!tok){ if (btn){ btn.disabled = false; btn.innerHTML = txt0; } UI.soft(); if (dolar) toast('Dólar das datas carregado. Para ações e FIIs da B3, ative as cotações automáticas (token da brapi.dev).', 6000); else configurarCotacoes(false); return; }
   for (const a of alvo){
     let pts = null, erro = '';
@@ -2382,7 +2493,10 @@ function seriesPreco(){
   const hoje = todayISO();
   for (const a of I.ativos){
     const manual = a.valorManual != null && a.valorManual !== '';
-    if (manual){ const q = qtdEm(a.id, hoje); if (q > 0) add(a.id, a.valorData || hoje, Number(a.valorManual) / q, 'valor informado'); }
+    if (manual){ const q = qtdEm(a.id, hoje); if (q > 0){ add(a.id, a.valorData || hoje, Number(a.valorManual) / q, 'valor informado');
+      if (rfAuto(a) && hoje > a.valorData){ const d0 = a.valorData, passo = Math.max(1, Math.ceil(difDias(d0, hoje) / 60));   // pontos ao longo da curva da taxa
+        for (let x = Date.parse(d0 + 'T12:00:00') + passo * _diaMs; x < Date.parse(hoje + 'T12:00:00'); x += passo * _diaMs){ const d = isoDia(x); add(a.id, d, valorRF(a, d).v / q, 'corrigido pela taxa'); }
+        add(a.id, hoje, valorRF(a, hoje).v / q, 'corrigido pela taxa'); } } }
     else if (a.preco > 0 && a.precoData) add(a.id, a.precoData, Number(a.preco), 'cotação');
   }
   if (I.usd && I.usdData) add('USD', I.usdData, Number(I.usd), 'cotação');
@@ -2458,10 +2572,7 @@ async function buscarHistoricoPeriodo(d0, d1, {silencioso = false, btn = null} =
   const ini = new Date(Date.parse(d0 + 'T12:00:00') - 10 * 864e5).toISOString().slice(0, 10);
   // dólar diário
   if (I.ativos.some(a => a.moeda === 'USD')){
-    const n = Math.min(360, Math.ceil(difDias(ini, d1)) + 5), ymd = d => d.replaceAll('-', '');
-    try { const r = await fetch(`https://economia.awesomeapi.com.br/json/daily/USD-BRL/${n}?start_date=${ymd(ini)}&end_date=${ymd(d1)}`, {cache: 'no-store'});
-      if (r.ok){ const arr = await r.json(); novos.USD = {}; for (const x of arr){ const d = new Date(Number(x.timestamp) * 1000).toISOString().slice(0, 10); if (parseFloat(x.bid) > 0) novos.USD[d] = parseFloat(x.bid); } }
-      else falhas.push('Dólar: erro ' + r.status); } catch { falhas.push('Dólar: sem conexão'); }
+    const u = await dolarPeriodo(ini, d1); if (Object.keys(u).length) novos.USD = u; else falhas.push('Dólar: nenhuma fonte respondeu');
   }
   if (tok){
     const dias = difDias(ini, hoje), rg = ['1mo', '3mo', '6mo', '1y', '2y', '5y'].find((x, i) => [30, 90, 180, 365, 730, 1825][i] >= dias + 3) || 'max';
@@ -2680,7 +2791,7 @@ function vInvAtivos(v){
           <tbody>${lista.map(p => { const c = classe(p.a.classe), vc = valClasse(p.a.classe); return `<tr data-a="${p.a.id}">
             <td class="l">${chipClasse(c)}</td><td class="l"><b>${esc(p.a.ticker)}</b>${p.a.moeda === 'USD' ? ' <span class="badge">US$</span>' : ''}</td>
             <td class="num">${p.qtd ? qtdFmt(p.qtd) : '–'}</td><td class="num">${p.pm ? fmt(p.pm) : '–'}</td>
-            <td class="num">${p.a.valorManual != null && p.a.valorManual !== '' ? '<span class="small faint">valor manual</span>' : p.preco ? (p.a.moeda === 'USD' ? 'US$ ' + p.preco.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : fmt(p.preco)) : '<span class="neg small">sem preço</span>'}</td>
+            <td class="num">${rfAuto(p.a) ? `<span class="small faint" title="Valor informado em ${fmtDate(p.a.valorData)} (${fmt(Number(p.a.valorManual))}), corrigido até hoje pela taxa${p.rfEst ? '. Usa o último índice divulgado para os dias mais recentes' : ''}">${esc(rfDescr(p.a))}${p.rfEst ? ' ≈' : ''}</span>` : p.a.valorManual != null && p.a.valorManual !== '' ? '<span class="small faint">valor manual</span>' : p.preco ? (p.a.moeda === 'USD' ? 'US$ ' + p.preco.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : fmt(p.preco)) : '<span class="neg small">sem preço</span>'}</td>
             <td class="num"><b>${fmt(p.valor)}</b></td><td class="num">${vc ? pct(p.valor / vc, 1) : '–'}</td>
             <td class="num"><span class="badge ${p.nota > 0 ? 'b-entrada' : ''}" title="${p.a.notaModo === 'perguntas' ? 'Nota pelas perguntas' : 'Nota manual'}">${p.nota}${p.a.notaModo === 'perguntas' ? ' ?' : ''}</span></td>
             <td class="num ${p.lucro < 0 ? 'neg' : 'pos'}">${p.custo ? pct(p.ret, 1) : '–'}</td>
@@ -2710,6 +2821,8 @@ function openAtivo(a){
       <div class="row2"><div class="fld"><label for="a-mk">Mercado</label><select id="a-mk"><option value="B3" ${a.mercado !== 'US' ? 'selected' : ''}>Brasil (R$)</option><option value="US" ${a.mercado === 'US' ? 'selected' : ''}>Exterior (US$)</option></select></div>
         <div class="fld"><label for="a-pr">Preço atual (${a.moeda === 'USD' ? 'US$' : 'R$'})</label><input type="text" id="a-pr" inputmode="decimal" value="${a.preco != null ? Number(a.preco).toLocaleString('pt-BR', {maximumFractionDigits: 6}) : ''}" placeholder="0,00"><div class="hint">${a.precoData ? 'atualizado em ' + fmtDate(a.precoData) : ''}</div></div></div>
       <div class="row2"><div class="fld"><label for="a-vm">Valor atual total (R$) — só para renda fixa</label><input type="text" id="a-vm" inputmode="decimal" value="${a.valorManual != null && a.valorManual !== '' ? Number(a.valorManual).toLocaleString('pt-BR', {minimumFractionDigits: 2}) : ''}" placeholder="deixe vazio para usar quantidade × preço"><div class="hint">${a.valorData ? 'informado em ' + fmtDate(a.valorData) : 'Ex.: valor bruto do CDB/Tesouro no extrato.'}</div></div>
+        <div class="fld"><label for="a-rfi">Rentabilidade contratada — renda fixa</label><div style="display:flex;gap:8px"><select id="a-rfi" style="flex:1"><option value="">Nenhuma (valor fixo)</option>${Object.entries(RF_INDEX).map(([k, n]) => `<option value="${k}" ${a.rfIndex === k ? 'selected' : ''}>${n}</option>`).join('')}</select><input type="text" id="a-rft" inputmode="decimal" style="width:96px" value="${Number(a.rfTaxa) > 0 ? Number(a.rfTaxa).toLocaleString('pt-BR', {maximumFractionDigits: 4}) : ''}" placeholder="taxa %"></div><div class="hint" id="a-rfh"></div></div></div>
+      <div class="row2">
         <div class="fld"><label for="a-fr">Permite comprar fração?</label><select id="a-fr"><option value="" ${a.fracao == null ? 'selected' : ''}>Igual à classe</option><option value="1" ${a.fracao === true ? 'selected' : ''}>Sim</option><option value="0" ${a.fracao === false ? 'selected' : ''}>Não</option></select></div></div>
       <div class="fld"><label>Nota do ativo</label><div class="seg" id="a-nm"><button type="button" data-m="manual">Manual</button><button type="button" data-m="perguntas">Pelas perguntas</button></div></div>
       <div id="a-nota-man" class="fld"><input type="number" id="a-nota" value="${Number(a.nota) || 0}" style="width:120px"><div class="hint">Nota 0 = não recebe aportes (fica fora da sugestão).</div></div>
@@ -2733,18 +2846,25 @@ function openAtivo(a){
   };
   $$('#a-nm button', E).forEach(b => b.onclick = () => { modo = b.dataset.m; desenha(); });
   $('#a-cl', E).onchange = desenha; $('#a-mk', E).onchange = () => { $('label[for="a-pr"]', E).textContent = `Preço atual (${$('#a-mk', E).value === 'US' ? 'US$' : 'R$'})`; };
+  const dicaRF = () => { const k = $('#a-rfi', E).value, h = $('#a-rfh', E); $('#a-rft', E).disabled = !k;
+    h.innerHTML = !k ? 'Com a taxa, o app corrige o valor sozinho todo dia a partir do último valor informado.' : k === 'ipca' ? 'Ex.: IPCA + 6,5 → digite 6,5. Usa o IPCA do Banco Central.' : k === 'pre' ? 'Ex.: 12,8% ao ano → digite 12,8.' : 'Ex.: 110% do CDI → digite 110. Usa o CDI do Banco Central.';
+    const ex = posicoes()[a.id]; if (k && rfAuto(a) && ex) h.innerHTML += `<br>Hoje: <b>${fmt(ex.valor)}</b> (informado ${fmt(Number(a.valorManual))} em ${fmtDate(a.valorData)}).`; };
+  $('#a-rfi', E).onchange = dicaRF; dicaRF();
   desenha(); $('#a-tk', E).focus();
   $('#a-ok', E).onclick = () => {
     const tk = $('#a-tk', E).value.trim(); if (!tk) return $('#a-err', E).textContent = 'Informe o ticker.';
     if (I.ativos.some(x => x.id !== a.id && x.ticker.toUpperCase() === tk.toUpperCase())) return $('#a-err', E).textContent = 'Já existe um ativo com esse ticker.';
     const pr = $('#a-pr', E).value.trim() ? parseNum($('#a-pr', E).value) : null; if (pr != null && !(pr >= 0)) return $('#a-err', E).textContent = 'Preço inválido.';
     const vm = $('#a-vm', E).value.trim() ? parseNum($('#a-vm', E).value) : null; if (vm != null && !(vm >= 0)) return $('#a-err', E).textContent = 'Valor inválido.';
-    const merc = $('#a-mk', E).value, fr = $('#a-fr', E).value;
-    const na = {...a, ticker: tk, classe: $('#a-cl', E).value, mercado: merc, moeda: merc === 'US' ? 'USD' : 'BRL', fracao: fr === '' ? null : fr === '1', notaModo: modo, respostas: resp, nota: Number($('#a-nota', E).value) || 0};
+    const merc = $('#a-mk', E).value, fr = $('#a-fr', E).value, rfi = $('#a-rfi', E).value, rft = $('#a-rft', E).value.trim() ? parseNum($('#a-rft', E).value) : null;
+    if (rfi && !(rft > 0)) return $('#a-err', E).textContent = 'Informe a taxa contratada (ex.: 6,5).';
+    if (rfi && vm == null) return $('#a-err', E).textContent = 'Para corrigir pela taxa, informe também o valor atual total (R$) de hoje.';
+    const na = {...a, ticker: tk, classe: $('#a-cl', E).value, mercado: merc, moeda: merc === 'US' ? 'USD' : 'BRL', fracao: fr === '' ? null : fr === '1', notaModo: modo, respostas: resp, nota: Number($('#a-nota', E).value) || 0, rfIndex: rfi || null, rfTaxa: rfi ? rft : null};
     if (pr !== a.preco){ na.preco = pr; na.precoData = pr != null ? todayISO() : null; }
     if (vm !== (a.valorManual === '' ? null : a.valorManual)){ na.valorManual = vm; na.valorData = vm != null ? todayISO() : null; }
     Store.updateInv(i => { const k = i.ativos.findIndex(x => x.id === na.id); if (k >= 0) i.ativos[k] = na; else i.ativos.push(na); if (na.preco > 0 && na.precoData) pontoPreco(i, na.id, na.precoData, Number(na.preco)); });
     M.close(); UI.soft(); toast('Ativo salvo.');
+    if (rfAuto(na)) atualizarIndices({forcar: true}).then(r => { UI.soft(); if (r?.falha.length) toast('Não consegui buscar ' + r.falha.map(f => f.t).join(' e ') + ' no Banco Central agora; o app tenta de novo depois.', 6000); });
   };
   $('#a-tr', E) && ($('#a-tr', E).onclick = () => { M.close(); openTrans(null, {ativo: a.id}); });
   $('#a-del', E) && ($('#a-del', E).onclick = () => {
